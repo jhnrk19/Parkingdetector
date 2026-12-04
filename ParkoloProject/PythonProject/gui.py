@@ -1150,12 +1150,33 @@ class ParkingAppGUI:
             ov = report.get("overfitting_check", {})
             err_a = report.get("error_analysis", {})
             rai = report.get("responsible_ai", {})
+            succ = report.get("success_summary", {})
+            rs = report.get("run_summary", {})
 
             lines = [
-                f"=== PROBLÉMA ÉS KÖRNYEZET ===",
+                "=== PROBLÉMA ÉS KÖRNYEZET ===",
                 f"Feladat: {report.get('problem', {}).get('task')}",
                 f"Győztes modell (Validation mAP50-95 alapján): {report.get('winner_model')}",
-                f"Eszköz: {report.get('device')} | Futási idő: {report.get('duration_sec')} mp | Seed: {report.get('seed')}",
+                f"Eszköz: {report.get('device')} | Teljes futási idő: {report.get('duration_sec')} mp | Seed: {report.get('seed')}",
+                "",
+                "=== SIKERESSÉGI ÖSSZEFOGLALÓ (TEST HALMAZ) ===",
+                f"Test Precision: {succ.get('test_precision_pct')}% | Recall: {succ.get('test_recall_pct')}% | F1: {succ.get('test_f1_pct')}%",
+                f"Test mAP@50: {succ.get('test_map50_pct')}% | mAP@50-95: {succ.get('test_map50_95_pct')}%",
+                f"Javulás a Baseline-hoz képest: mAP@50 {succ.get('map50_gain_pct_points'):+}%p | F1 {succ.get('f1_gain_pct_points'):+}%p"
+                if succ.get("map50_gain_pct_points") is not None
+                else "Javulás a Baseline-hoz képest: -",
+                "",
+                "=== FUTTATÁSOK ÉS PARAMÉTEREK ===",
+                f"Tanítási futások száma: {rs.get('total_training_runs')} | Kiértékelések száma: {rs.get('total_eval_runs')} | Konfigurált epochok: {rs.get('epochs_configured_per_run')}",
+            ]
+            for v_name, v_info in (rs.get("variants_detail") or {}).items():
+                p_info = v_info.get("params") or {}
+                lines.append(
+                    f"- {v_name}: {v_info.get('epochs_completed')} epoch (early_stop={v_info.get('early_stopped')}), "
+                    f"idő={v_info.get('duration_sec')} mp, tanított képek={v_info.get('samples_seen_total')}, "
+                    f"paraméterek: össz={p_info.get('total')}, tanítható={p_info.get('trainable')}, fagyasztott={p_info.get('frozen')}"
+                )
+            lines += [
                 "",
                 "=== ADATKÉSZLET ÉS TISZTÍTÁS ===",
                 f"Mintavételezett képkockák: {ds.get('sampled_candidates')} | Megtartva: {ds.get('kept_frames')}",
@@ -1192,6 +1213,49 @@ class ParkingAppGUI:
             ]
             txt.insert("1.0", "\n".join(lines))
             txt.configure(state="disabled")
+
+            # 2. Részletes tanítási napló és epochok fül
+            log_frame = tk.Frame(nb, bg="#0f172a")
+            nb.add(log_frame, text="Tanítási Napló & Epochok")
+            log_txt = tk.Text(
+                log_frame,
+                bg="#1e293b",
+                fg="#f8fafc",
+                font=("Consolas", 9),
+                wrap=tk.NONE,
+                padx=14,
+                pady=12,
+                borderwidth=0,
+            )
+            log_scroll_y = ttk.Scrollbar(log_frame, orient="vertical", command=log_txt.yview)
+            log_scroll_x = ttk.Scrollbar(log_frame, orient="horizontal", command=log_txt.xview)
+            log_txt.configure(yscrollcommand=log_scroll_y.set, xscrollcommand=log_scroll_x.set)
+            log_scroll_y.pack(side=tk.RIGHT, fill=tk.Y)
+            log_scroll_x.pack(side=tk.BOTTOM, fill=tk.X)
+            log_txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+            log_lines = ["=== VÉGREHAJTÁSI FÁZISOK ==="]
+            for entry in report.get("execution_log", []):
+                log_lines.append(
+                    f"[{entry.get('duration_sec')} mp] {entry.get('phase')} -> {entry.get('details')}"
+                )
+            for v_name, ep_list in (report.get("epoch_history") or {}).items():
+                log_lines += [
+                    "",
+                    f"=== EPOCHOK: {v_name} ({len(ep_list)} lefutott epoch) ===",
+                    "Epoch | TrainLoss (Box/Cls/DFL)      | ValLoss (Box/Cls/DFL)        | Prec   | Rec    | F1     | mAP50  | mAP50-95 | LR",
+                    "-" * 124,
+                ]
+                for ep in ep_list:
+                    log_lines.append(
+                        f"{str(ep.get('epoch')).rjust(5)} | "
+                        f"{ep.get('train_total_loss'):.4f} ({ep.get('train_box_loss'):.3f}/{ep.get('train_cls_loss'):.3f}/{ep.get('train_dfl_loss'):.3f}) | "
+                        f"{ep.get('val_total_loss'):.4f} ({ep.get('val_box_loss'):.3f}/{ep.get('val_cls_loss'):.3f}/{ep.get('val_dfl_loss'):.3f}) | "
+                        f"{ep.get('precision'):.4f} | {ep.get('recall'):.4f} | {ep.get('f1'):.4f} | "
+                        f"{ep.get('map50'):.4f} | {ep.get('map50_95'):.4f}   | {ep.get('lr'):.6f}"
+                    )
+            log_txt.insert("1.0", "\n".join(log_lines))
+            log_txt.configure(state="disabled")
 
             tab_titles = {
                 "dataset_summary.png": "Adatkészlet & Tisztítás",

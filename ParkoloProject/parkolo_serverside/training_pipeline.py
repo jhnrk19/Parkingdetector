@@ -672,6 +672,58 @@ def _plot_interpretability_saliency(
     plt.close(fig)
 
 
+def _count_model_params(model: Any) -> dict[str, int]:
+    """Összeszámolja a modell összes, tanítható és befagyasztott paramétereit."""
+    torch_mod = getattr(model, "model", None)
+    if torch_mod is None or not hasattr(torch_mod, "parameters"):
+        return {"total": 0, "trainable": 0, "frozen": 0}
+    total = 0
+    trainable = 0
+    for p in torch_mod.parameters():
+        n = int(p.numel())
+        total += n
+        if p.requires_grad:
+            trainable += n
+    return {"total": total, "trainable": trainable, "frozen": total - trainable}
+
+
+def _format_epoch_history(rows: list[dict[str, float]]) -> list[dict[str, Any]]:
+    """Epochonkénti részletes metrikák kinyerése a results.csv-ből."""
+    history: list[dict[str, Any]] = []
+    for i, r in enumerate(rows):
+        ep = int(round(r.get("epoch", i + 1)))
+        t_box = float(r.get("train/box_loss", 0.0))
+        t_cls = float(r.get("train/cls_loss", 0.0))
+        t_dfl = float(r.get("train/dfl_loss", 0.0))
+        v_box = float(r.get("val/box_loss", 0.0))
+        v_cls = float(r.get("val/cls_loss", 0.0))
+        v_dfl = float(r.get("val/dfl_loss", 0.0))
+        p = float(r.get("metrics/precision(B)", r.get("metrics/precision(M)", 0.0)))
+        rec = float(r.get("metrics/recall(B)", r.get("metrics/recall(M)", 0.0)))
+        f1 = (2.0 * p * rec / (p + rec)) if (p + rec) > 0 else 0.0
+        m50 = float(r.get("metrics/mAP50(B)", r.get("metrics/mAP50(M)", 0.0)))
+        m5095 = float(r.get("metrics/mAP50-95(B)", r.get("metrics/mAP50-95(M)", 0.0)))
+        lr0 = float(r.get("lr/pg0", 0.0))
+        history.append({
+            "epoch": ep,
+            "train_box_loss": round(t_box, 4),
+            "train_cls_loss": round(t_cls, 4),
+            "train_dfl_loss": round(t_dfl, 4),
+            "train_total_loss": round(t_box + t_cls + t_dfl, 4),
+            "val_box_loss": round(v_box, 4),
+            "val_cls_loss": round(v_cls, 4),
+            "val_dfl_loss": round(v_dfl, 4),
+            "val_total_loss": round(v_box + v_cls + v_dfl, 4),
+            "precision": round(p, 4),
+            "recall": round(rec, 4),
+            "f1": round(f1, 4),
+            "map50": round(m50, 4),
+            "map50_95": round(m5095, 4),
+            "lr": round(lr0, 6),
+        })
+    return history
+
+
 def run_full_training_suite(
     video_path: Path,
     job_dir: Path,
@@ -684,6 +736,7 @@ def run_full_training_suite(
     """Lefuttatja a teljes adatelőkészítő, transfer learning, kiértékelő és riportkészítő láncot."""
     _set_seed(RANDOM_SEED)
     t_start = time.time()
+    execution_log: list[dict[str, Any]] = []
     dataset_dir = job_dir / "dataset"
     runs_dir = job_dir / "runs"
     report_dir = job_dir / "report"
@@ -692,6 +745,7 @@ def run_full_training_suite(
     if progress_cb:
         progress_cb(40, "Saját adatkészlet összeállítása és tisztítása a videóból…")
 
+    t_ds = time.time()
     ds_stats = build_clean_yolo_dataset(
         video_path=video_path,
         dataset_dir=dataset_dir,
@@ -700,7 +754,13 @@ def run_full_training_suite(
         model_lock=model_lock,
         progress_cb=progress_cb,
     )
+    execution_log.append({
+        "phase": "1. Adatkészlet-építés, tisztítás és időrendi felosztás",
+        "duration_sec": round(time.time() - t_ds, 2),
+        "details": f"{ds_stats['sampled_candidates']} jelöltből {ds_stats['kept_frames']} tiszta képkocka, {ds_stats['total_vehicle_labels']} járműcímke.",
+    })
     data_yaml = ds_stats["data_yaml"]
+    train_frame_count = ds_stats["splits"]["train"]["frames"]
 
     runs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -710,6 +770,8 @@ def run_full_training_suite(
     # 1. Baseline: Előre tanított YOLOv8x-OBB kiértékelése a Test halmazon
     if progress_cb:
         progress_cb(55, "Baseline modell (előre tanított YOLOv8x-OBB) kiértékelése…")
+    t_base = time.time()
+    base_params = _count_model_params(base_model)
     with model_lock:
         base_val = base_model.val(
             data=data_yaml, split="val", imgsz=TRAIN_IMGSZ, batch=TRAIN_BATCH, device=device,
@@ -721,10 +783,17 @@ def run_full_training_suite(
         )
     base_val_m = _extract_val_metrics(base_val)
     base_test_m = _extract_val_metrics(base_test)
+    base_dur = round(time.time() - t_base, 2)
+    execution_log.append({
+        "phase": "2. Baseline kiértékelés (Pretrained YOLOv8x-OBB zero-shot)",
+        "duration_sec": base_dur,
+        "details": f"Val mAP@50={base_val_m['map50']}, Test mAP@50={base_test_m['map50']}, Test F1={base_test_m['f1']}",
+    })
 
     # 2. Transfer Learning Variáns A: Befagyasztott gerincháló (freeze=10, AdamW)
     if progress_cb:
         progress_cb(62, "Transfer Learning A: Befagyasztott gerincháló (AdamW) tanítása…")
+    t_a = time.time()
     model_a = YOLO(base_model_path)
     with model_lock:
         model_a.train(
@@ -751,6 +820,7 @@ def run_full_training_suite(
             plots=False,
             verbose=False,
         )
+    params_a = _count_model_params(model_a)
     best_a_path = runs_dir / "frozen_adamw" / "weights" / "best.pt"
     eval_a = YOLO(str(best_a_path)) if best_a_path.is_file() else model_a
     with model_lock:
@@ -763,10 +833,18 @@ def run_full_training_suite(
                        workers=0, project=str(runs_dir), name="test_frozen_adamw", exist_ok=True, plots=False, verbose=False)
         )
     curves_a = _parse_results_csv(runs_dir / "frozen_adamw" / "results.csv")
+    hist_a = _format_epoch_history(curves_a)
+    dur_a = round(time.time() - t_a, 2)
+    execution_log.append({
+        "phase": "3. Transfer Learning A (Frozen backbone freeze=10, AdamW)",
+        "duration_sec": dur_a,
+        "details": f"{len(hist_a)}/{TRAIN_EPOCHS} epoch lefutott, Val mAP@50={a_val_m['map50']}, Test mAP@50={a_test_m['map50']}",
+    })
 
     # 3. Transfer Learning Variáns B: Teljes finomhangolás (freeze=0, SGD)
     if progress_cb:
         progress_cb(76, "Transfer Learning B: Teljes finomhangolás (SGD) tanítása…")
+    t_b = time.time()
     model_b = YOLO(base_model_path)
     with model_lock:
         model_b.train(
@@ -794,6 +872,7 @@ def run_full_training_suite(
             plots=False,
             verbose=False,
         )
+    params_b = _count_model_params(model_b)
     best_b_path = runs_dir / "finetune_sgd" / "weights" / "best.pt"
     eval_b = YOLO(str(best_b_path)) if best_b_path.is_file() else model_b
     with model_lock:
@@ -803,9 +882,16 @@ def run_full_training_suite(
         )
         b_test_m = _extract_val_metrics(
             eval_b.val(data=data_yaml, split="test", imgsz=TRAIN_IMGSZ, batch=TRAIN_BATCH, device=device,
-                       project=str(runs_dir), name="test_finetune_sgd", exist_ok=True, plots=False, verbose=False)
+                       workers=0, project=str(runs_dir), name="test_finetune_sgd", exist_ok=True, plots=False, verbose=False)
         )
     curves_b = _parse_results_csv(runs_dir / "finetune_sgd" / "results.csv")
+    hist_b = _format_epoch_history(curves_b)
+    dur_b = round(time.time() - t_b, 2)
+    execution_log.append({
+        "phase": "4. Transfer Learning B (Full fine-tuning freeze=0, SGD)",
+        "duration_sec": dur_b,
+        "details": f"{len(hist_b)}/{TRAIN_EPOCHS} epoch lefutott, Val mAP@50={b_val_m['map50']}, Test mAP@50={b_test_m['map50']}",
+    })
 
     # Modellválasztás kizárólag a Validation halmaz alapján (adatszivárgás elkerülése)
     candidates_val = [
@@ -824,12 +910,18 @@ def run_full_training_suite(
         "Fine-tuned (SGD)": b_test_m,
     }
 
+    t_vis = time.time()
     _plot_dataset_summary(ds_stats, report_dir / "dataset_summary.png")
     _plot_learning_curves({"Frozen (AdamW)": curves_a, "Fine-tuned (SGD)": curves_b}, report_dir / "learning_curves.png")
     _plot_model_comparison(models_test, report_dir / "model_comparison.png")
     _plot_confusion_matrix(winner_test_m.get("confusion_matrix_3x3"), winner_name, report_dir / "confusion_matrix.png")
     err_summary = _plot_error_analysis(dataset_dir, winner_model, device, model_lock, report_dir / "error_analysis.png")
     _plot_interpretability_saliency(dataset_dir, winner_model, device, model_lock, report_dir / "interpretability_saliency.png")
+    execution_log.append({
+        "phase": "5. Ábrák, hibaelemzés és saliency hőtérkép generálása",
+        "duration_sec": round(time.time() - t_vis, 2),
+        "details": f"6 db PNG ábra elkészült | Test minta hibaelemzés: TP={err_summary['tp']}, FP={err_summary['fp']}, FN={err_summary['fn']}",
+    })
 
     # Ideiglenes tanítási súlyok és képek törlése, hogy ne foglalják a tárhelyet
     shutil.rmtree(runs_dir, ignore_errors=True)
@@ -844,12 +936,73 @@ def run_full_training_suite(
         va = last.get("val/box_loss", 0.0) + last.get("val/cls_loss", 0.0) + last.get("val/dfl_loss", 0.0)
         return {"train_loss": round(tr, 4), "val_loss": round(va, 4), "gap": round(va - tr, 4)}
 
+    def _best_epoch(hist: list[dict[str, Any]]) -> int | None:
+        if not hist:
+            return None
+        return max(hist, key=lambda x: x["map50_95"])["epoch"]
+
+    run_summary = {
+        "total_training_runs": 2,
+        "total_eval_runs": 6,
+        "epochs_configured_per_run": TRAIN_EPOCHS,
+        "early_stopping_patience": 3,
+        "train_frames_per_epoch": train_frame_count,
+        "variants_detail": {
+            "Baseline (Pretrained)": {
+                "epochs_completed": 0,
+                "early_stopped": False,
+                "duration_sec": base_dur,
+                "params": base_params,
+                "samples_seen_total": 0,
+                "best_epoch": None,
+            },
+            "Frozen (AdamW)": {
+                "epochs_completed": len(hist_a),
+                "early_stopped": len(hist_a) < TRAIN_EPOCHS,
+                "duration_sec": dur_a,
+                "params": params_a,
+                "samples_seen_total": train_frame_count * len(hist_a),
+                "best_epoch": _best_epoch(hist_a),
+            },
+            "Fine-tuned (SGD)": {
+                "epochs_completed": len(hist_b),
+                "early_stopped": len(hist_b) < TRAIN_EPOCHS,
+                "duration_sec": dur_b,
+                "params": params_b,
+                "samples_seen_total": train_frame_count * len(hist_b),
+                "best_epoch": _best_epoch(hist_b),
+            },
+        },
+    }
+
+    success_summary = {
+        "winner_model": winner_name,
+        "baseline_map50": base_test_m["map50"],
+        "winner_map50": winner_test_m["map50"],
+        "map50_gain_pct_points": round((winner_test_m["map50"] - base_test_m["map50"]) * 100.0, 2),
+        "baseline_f1": base_test_m["f1"],
+        "winner_f1": winner_test_m["f1"],
+        "f1_gain_pct_points": round((winner_test_m["f1"] - base_test_m["f1"]) * 100.0, 2),
+        "test_precision_pct": round(winner_test_m["precision"] * 100.0, 2),
+        "test_recall_pct": round(winner_test_m["recall"] * 100.0, 2),
+        "test_f1_pct": round(winner_test_m["f1"] * 100.0, 2),
+        "test_map50_pct": round(winner_test_m["map50"] * 100.0, 2),
+        "test_map50_95_pct": round(winner_test_m["map50_95"] * 100.0, 2),
+    }
+
     report_doc = {
         "duration_sec": round(time.time() - t_start, 2),
         "seed": RANDOM_SEED,
         "device": device,
         "base_model": base_model_path,
         "winner_model": winner_name,
+        "success_summary": success_summary,
+        "run_summary": run_summary,
+        "execution_log": execution_log,
+        "epoch_history": {
+            "Frozen (AdamW)": hist_a,
+            "Fine-tuned (SGD)": hist_b,
+        },
         "problem": {
             "task": "Objektumdetektálás (Oriented Bounding Box) + Parkolóhely-foglaltság becslés",
             "input": "Drón / magaslati kamera videófolyam (MP4/AVI/MOV)",
